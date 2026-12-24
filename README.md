@@ -24,24 +24,44 @@ LLM ←→ MCP Server (Node.js) ←→ WebSocket ←→ CEP Panel ←→ ExtendS
 
 ### Automatic Install
 
+Close Premiere Pro, then run:
+
 ```bash
-git clone https://github.com/antipaster/Adobe-Premiere-Pro-MCP.git
+git clone -b cts/ai-editing-agent https://github.com/cuttosuccess-coder/Adobe-Premiere-Pro-MCP.git
 cd Adobe-Premiere-Pro-MCP
 install.bat
 ```
 
 The installer will:
 1. Enable unsigned CEP extensions (debug mode)
-2. Symlink the CEP panel into Premiere Pro's extensions folder
+2. Link the `cep` folder into Premiere Pro's extensions folder. An existing link is replaced.
 3. Install dependencies and build
-4. Configure Claude Desktop and Claude Code or Codex
+4. Configure Claude Desktop and Claude Code. An existing `premiere-pro` entry is left as it is, so if it points to another folder, change its path to this folder's `dist/server.js`.
+
+Keep the folder where it is afterwards: Premiere Pro and Claude both run from it.
 
 ### Connect
 
 1. Open Premiere Pro
 2. Go to **Window > Extensions > MCP Bridge**
-3. The panel should show **"Connected"**
-4. Start Claude/Codex and use Premiere Pro tools
+3. Start Claude. The panel should show **Connected**
+4. Ask Claude to run `cts_bridge_diagnostics`
+
+### Update
+
+Nothing updates by itself. To update:
+
+1. `git pull`
+2. `npm install`
+3. `npm run build`
+4. Close and reopen the MCP Bridge panel
+5. Restart Claude, or reconnect `premiere-pro` with `/mcp` in Claude Code
+
+If the panel still shows the old version, restart Premiere Pro.
+
+## The panel
+
+The CTS AI Editing Agent panel shows the connection, the open project, the active sequence with its size, frame rate and tracks, the last action, the last error, a connection log, and the versions. It reads the project every 5 seconds while it is visible and idle, and never changes it.
 
 ## Configuration
 
@@ -64,6 +84,29 @@ Copy `config.example.json` to `config.json` and edit:
 | `elevenlabs.api_key` | ElevenLabs API key for AI voiceover | `""` |
 | `elevenlabs.default_voice_id` | Default voice (Rachel) | `21m00Tcm4TlvDq8ikWAM` |
 | `elevenlabs.default_model` | TTS model | `eleven_multilingual_v2` |
+
+### WebSocket
+
+The server listens on `port`, and the panel connects to `ws://localhost:<port>`. To use another port, set it in `config.json` (or the `PPRO_MCP_PORT` environment variable), restart Claude, and type the same number in the panel's **Port** box. The panel remembers it.
+
+- Only a panel on this computer can connect. Other computers and web pages are refused.
+- The panel reconnects by itself every few seconds. A lost connection is noticed within about 30 seconds.
+- One panel is used at a time. If a second one connects, the first pauses until you press **Reconnect** in it.
+- Commands time out after 30 seconds (placing a CTS clip: 2 minutes). Change the 30 seconds with `PPRO_MCP_TIMEOUT_MS`.
+- Each Claude window starts its own server, but only one can hold the port. When it closes, another takes over.
+
+### Versions
+
+The panel and server tell each other their versions when they connect.
+
+| Panel and server | Result |
+|---|---|
+| Same version | No message |
+| Same major version, for example 1.1.0 and 1.2.0 | Works, with a warning |
+| Different major version or protocol | Marked incompatible in the panel and in diagnostics |
+| One of them older than 1.1.0 | Existing tools work. The panel warns about an old server, and diagnostics about an old panel. |
+
+When releasing, change the version in `package.json`, `package-lock.json`, `cep/js/version.js` and `cep/CSXS/manifest.xml`. `npm test` fails if they differ.
 
 
 ## Tools (170+)
@@ -94,13 +137,25 @@ Copy `config.example.json` to `config.json` and edit:
 
 ### CTS AI Editing Agent (8 tools)
 
+- `cts_bridge_diagnostics` — check the server, connection, panel, versions, project, sequence, settings and project items. Read-only.
 - `cts_probe_media` — inspect local media metadata with FFprobe.
 - `cts_analyze_source_footage` — detect candidate scene boundaries and audio silence intervals with FFmpeg.
 - `cts_generate_edit_blueprint` — generate a reviewable first-pass timeline plan from reference analysis, source shot ranges and a creative brief.
-- `cts_execute_approved_blueprint` — insert clips into the active Premiere sequence after explicit approval and sequence-settings checks.
+- `cts_execute_approved_blueprint` — place the clips in the active Premiere sequence after explicit approval.
 - `cts_validate_edit_blueprint` — validate a proposed edit plan without changing Premiere.
 - `cts_save_edit_blueprint` — save a validated JSON edit plan locally.
 - `cts_analyze_reference_video` — sample frames with FFmpeg and analyse visual editing style with the Anthropic vision API.
+
+How an approved blueprint is placed:
+
+- Files, sequence settings, tracks and free space are all checked first. If anything is wrong, nothing changes.
+- Clips go only on empty, unlocked track space. Existing clips are never moved, trimmed or replaced.
+- Sound is placed only when a clip has an `audio_track`. Track numbers start at 0, so `0` is V1 or A1.
+- Footage already in the project is reused. New footage goes in a `CTS AI Editing Agent` bin.
+- Clips start on the exact frame asked for, or the next one if the frame rates differ.
+- If a clip fails, the run stops and reports what was placed. The project is never saved or exported.
+
+FFmpeg and FFprobe are needed for the media tools.
 
 CTS Vision configuration (set these in the environment used to launch the MCP server; never commit API keys):
 
@@ -130,7 +185,8 @@ premiere-pro-mcp/
 │   ├── server.ts           # Entry point
 │   ├── bridge.ts           # WebSocket bridge to CEP
 │   ├── config.ts           # Config loader
-│   └── tools/              # 14 tool modules
+│   ├── version.ts          # Version and compatibility check
+│   └── tools/              # 15 tool modules
 │       ├── index.ts
 │       ├── project.ts      # Project management
 │       ├── sequence.ts     # Sequence operations
@@ -144,6 +200,7 @@ premiere-pro-mcp/
 │       ├── graphics.ts     # Graphics, MOGRTs, text
 │       ├── playback.ts     # Playback & navigation
 │       ├── scripting.ts    # Raw ExtendScript & QE
+│       ├── cts.ts          # CTS AI Editing Agent and diagnostics
 │       ├── ai.ts           # ElevenLabs TTS
 │       └── connection.ts   # Connection status
 ├── cep/                    # CEP extension (runs inside Premiere)
@@ -151,7 +208,8 @@ premiere-pro-mcp/
 │   ├── index.html          # Panel UI
 │   ├── js/
 │   │   ├── CSInterface.js  # Adobe CSInterface v11
-│   │   └── main.js         # WebSocket client + JSX loader
+│   │   ├── version.js      # Panel version
+│   │   └── main.js         # WebSocket client, JSX loader, panel display
 │   └── jsx/                # ExtendScript modules
 │       ├── premiere.jsx    # Entry point
 │       ├── utils.jsx       # Shared helpers
@@ -165,7 +223,8 @@ premiere-pro-mcp/
 │       ├── metadata.jsx    # Metadata functions
 │       ├── captions.jsx    # Caption functions
 │       ├── graphics.jsx    # Graphics functions
-│       └── playback.jsx    # Playback functions
+│       ├── playback.jsx    # Playback functions
+│       └── cts.jsx         # CTS status, checks and clip placement
 ├── config.json             # Configuration
 ├── install.bat             # Auto-installer
 ├── package.json
@@ -176,3 +235,36 @@ premiere-pro-mcp/
 ## License
 
 MIT
+
+## Troubleshooting
+
+Start with `cts_bridge_diagnostics`. It says which step fails.
+
+| Problem | What to do |
+|---|---|
+| The panel is not in Window > Extensions | Run `install.bat` again and restart Premiere Pro |
+| "Waiting for Claude" | Start Claude, and check that the panel and server use the same port |
+| "another Claude window is using port 8097" | Close the other Claude window. This one takes over within a few seconds. |
+| "Paused" | Another panel took over. Press **Reconnect** to use this one. |
+| Version mismatch | Follow [Update](#update). Check that the panel link and Claude's `premiere-pro` entry use the same folder. |
+| "... is not in this panel" | The panel is an older copy. Update it, then close and reopen it. |
+| Timeout | Close any open dialog in Premiere Pro. The command may still have finished, so check the project before retrying. |
+| "Active sequence settings do not match" | The message shows the real size and frame rate. Make the blueprint with those numbers. Phone footage often gives rates such as 29.916. |
+
+## Testing
+
+```bash
+npm run typecheck
+npm test
+```
+
+The tests use a stand-in for Premiere Pro. Check these by hand in a **copy** of a project:
+
+1. Open the panel. It shows Connected, the project, the sequence and matching versions.
+2. Run `cts_bridge_diagnostics`. Every check passes.
+3. Close and reopen the panel. It reconnects by itself.
+4. Switch sequences. The panel follows within about 5 seconds.
+5. Run a one-clip blueprint on an empty track. The clip starts on the right frame, and nothing else moves.
+6. Run the same blueprint again. It is refused, because the space is taken.
+7. Lock the track and run it. It is refused, and nothing is imported.
+8. Close the project. Diagnostics report that no project is open.
