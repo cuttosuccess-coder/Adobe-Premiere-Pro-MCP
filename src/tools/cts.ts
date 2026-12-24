@@ -487,4 +487,130 @@ export function registerCtsTools(server: McpServer) {
     }
   );
 
+
+  server.registerTool(
+    "cts_execute_approved_blueprint",
+    {
+      description: "Execute an explicitly approved CTS edit blueprint in the currently active Premiere Pro sequence. The user must set approved=true. Imports source files, resolves project items, and inserts clips using the existing Premiere bridge. This is a mutating operation; review the blueprint and confirm approval before calling.",
+      inputSchema: {
+        blueprint_json: z.string().min(2).describe("Complete JSON edit blueprint previously returned by cts_generate_edit_blueprint or saved by cts_save_edit_blueprint"),
+        approved: z.boolean().describe("Explicit user approval to modify the active Premiere Pro project and timeline"),
+        sequence_name: z.string().optional().describe("Optional expected active sequence name; if supplied, execution stops if the active sequence name differs"),
+      },
+    },
+    async ({ blueprint_json, approved, sequence_name }) => {
+      if (!approved) {
+        return toolResult({ executed: false, error: "Approval required. Set approved=true only after the user has reviewed and approved this exact blueprint." });
+      }
+
+      const { isConnected, callPremiere } = await import("../bridge.js");
+      if (!isConnected()) {
+        return toolResult({ executed: false, error: "Premiere Pro is not connected. Open the MCP Bridge panel in Premiere Pro first." });
+      }
+
+      let blueprint: z.infer<typeof blueprintSchema>;
+      try {
+        const parsed = JSON.parse(blueprint_json);
+        const validation = blueprintSchema.safeParse(parsed);
+        if (!validation.success) {
+          return toolResult({ executed: false, error: "Blueprint validation failed.", issues: validation.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })) });
+        }
+        blueprint = validation.data;
+      } catch (error: any) {
+        return toolResult({ executed: false, error: "Blueprint is not valid JSON.", detail: error?.message ?? String(error) });
+      }
+
+      const active = await callPremiere("getActiveSequence");
+      if (!active || active.error || active.name === undefined) {
+        return toolResult({ executed: false, error: "Could not verify the active Premiere Pro sequence.", active_sequence: active });
+      }
+      if (sequence_name && active.name !== sequence_name) {
+        return toolResult({ executed: false, error: "Active sequence does not match the approved target.", expected: sequence_name, actual: active.name });
+      }
+      const settings = active.settings ?? active;
+      const width = Number(settings.videoFrameWidth ?? settings.width ?? settings.frameWidth);
+      const height = Number(settings.videoFrameHeight ?? settings.height ?? settings.frameHeight);
+      const fpsRaw = settings.videoFrameRate ?? settings.frameRate ?? settings.fps;
+      const fps = typeof fpsRaw === "object" && fpsRaw !== null
+        ? (Number(fpsRaw.numerator) / Number(fpsRaw.denominator))
+        : Number(fpsRaw);
+      if (Number.isFinite(width) && Number.isFinite(height) && Number.isFinite(fps)) {
+        if (width !== blueprint.sequence.width || height !== blueprint.sequence.height || Math.abs(fps - blueprint.sequence.fps) > 0.01) {
+          return toolResult({
+            executed: false,
+            error: "Active sequence settings do not match the approved blueprint. No clips were added.",
+            expected: blueprint.sequence,
+            actual: { width, height, fps },
+          });
+        }
+      } else {
+        return toolResult({ executed: false, error: "Could not verify active sequence dimensions and frame rate. No clips were added.", active_sequence: active });
+      }
+
+      const uniqueSources = [...new Set(blueprint.clips.map((clip) => clip.source))];
+      const imported = await callPremiere("importMedia", [JSON.stringify(uniqueSources), "", false]);
+      if (imported?.error) {
+        return toolResult({ executed: false, stage: "import", error: "Premiere Pro reported an import error.", detail: imported });
+      }
+
+      const resolved = new Map<string, string>();
+      for (const source of uniqueSources) {
+        const result = await callPremiere("findProjectItems", [basename(source), "clip"]);
+        const items = result?.items ?? result;
+        const match = Array.isArray(items)
+          ? items.find((item: any) => item.path === source || item.mediaPath === source || item.filePath === source)
+          : undefined;
+        const fallback = Array.isArray(items) && items.length === 1 ? items[0] : undefined;
+        const nodeId = match?.nodeId ?? fallback?.nodeId;
+        if (!nodeId) {
+          return toolResult({
+            executed: false,
+            stage: "resolve",
+            error: "Could not unambiguously resolve an imported source to a Premiere project item. No timeline clips have been inserted.",
+            source,
+            search_result: result,
+          });
+        }
+        resolved.set(source, nodeId);
+      }
+
+      const inserted: Array<{ source: string; timeline_start: number; track: number; result: any }> = [];
+      for (const clip of blueprint.clips) {
+        try {
+          const videoResult = await callPremiere("addClipToTimeline", [
+            resolved.get(clip.source), clip.video_track, clip.timeline_start, "video", clip.source_in, clip.source_out,
+          ]);
+          if (videoResult?.error) throw new Error(JSON.stringify(videoResult));
+          inserted.push({ source: clip.source, timeline_start: clip.timeline_start, track: clip.video_track, result: videoResult });
+
+          if (clip.audio_track !== undefined) {
+            const audioResult = await callPremiere("addClipToTimeline", [
+              resolved.get(clip.source), clip.audio_track, clip.timeline_start, "audio", clip.source_in, clip.source_out,
+            ]);
+            if (audioResult?.error) throw new Error(JSON.stringify(audioResult));
+          }
+        } catch (error: any) {
+          return toolResult({
+            executed: false,
+            partial: inserted.length > 0,
+            stage: "timeline_insert",
+            error: error?.message ?? String(error),
+            inserted_count: inserted.length,
+            inserted,
+            remaining_clips: blueprint.clips.length - inserted.length,
+            warning: "Premiere may contain a partial edit. Review the timeline and use Undo if necessary.",
+          });
+        }
+      }
+
+      return toolResult({
+        executed: true,
+        inserted_count: inserted.length,
+        sequence: active.name,
+        inserted,
+        note: "Clips inserted. Review timing, track placement, linked audio and sequence appearance before saving or exporting.",
+      });
+    }
+  );
+
 }
