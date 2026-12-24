@@ -3,10 +3,10 @@
                    Version="7.0"
                    ExtensionBundleId="com.mcp.premiere.bridge"
                    ExtensionBundleName="MCP Bridge"
-                   ExtensionBundleVersion="1.0.0">
+                   ExtensionBundleVersion="1.1.0">
 
   <ExtensionList>
-    <Extension Id="com.mcp.premiere.bridge.panel" Version="1.0.0" />
+    <Extension Id="com.mcp.premiere.bridge.panel" Version="1.1.0" />
   </ExtensionList>
 
   <ExecutionEnvironment>
@@ -36,8 +36,8 @@
           <Menu>MCP Bridge</Menu>
           <Geometry>
             <Size>
-              <Height>200</Height>
-              <Width>300</Width>
+              <Height>560</Height>
+              <Width>340</Width>
             </Size>
           </Geometry>
         </UI>

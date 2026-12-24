@@ -1,54 +1,111 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>MCP Bridge</title>
+  <title>CTS AI Editing Agent</title>
   <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { color-scheme: dark; }
+    html, body { height: 100%; }
     body {
-      font-family: Arial, sans-serif;
-      background: #1e1e1e;
-      color: #ccc;
-      padding: 12px;
-      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
       margin: 0;
+      padding: 12px;
+      background: #000000;
+      color: #FFFFFF;
+      font: 12px/1.45 "Segoe UI", Arial, sans-serif;
     }
-    #status {
-      padding: 8px;
-      border-radius: 4px;
-      margin-bottom: 8px;
-      font-weight: bold;
+    header { border-bottom: 2px solid #FFD700; padding-bottom: 10px; }
+    .brand { color: #FFD700; }
+    h1 { margin: 0; font-size: 17px; line-height: 1.25; }
+    dl { display: grid; grid-template-columns: 76px 1fr; gap: 4px 10px; margin: 0; }
+    dt { color: #A0A0A0; }
+    dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    #status { font-weight: 600; }
+    #status::before {
+      content: "";
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      margin-right: 6px;
+      border-radius: 50%;
+      background: currentColor;
     }
-    .connected { background: #1a3a1a; color: #4caf50; }
-    .disconnected { background: #3a1a1a; color: #f44336; }
-    .connecting { background: #3a3a1a; color: #ff9800; }
+    .connected, .good { color: #4CD964; }
+    .connecting, .busy { color: #FFD700; }
+    .disconnected { color: #A0A0A0; }
+    .bad { color: #FF6B6B; }
+    .notice { padding: 8px 10px; border: 1px solid #FF6B6B; border-radius: 4px; overflow-wrap: anywhere; }
+    #versionBox { border-color: #FFD700; }
+    .notice b { display: block; }
+    #errorBox b { color: #FF6B6B; }
+    #versionBox b { color: #FFD700; }
+    .log { display: flex; flex: 1; flex-direction: column; gap: 4px; min-height: 110px; }
+    .log label { color: #A0A0A0; }
     #log {
-      background: #111;
-      border: 1px solid #333;
-      border-radius: 4px;
-      padding: 8px;
-      height: 100px;
+      flex: 1;
+      min-height: 0;
       overflow-y: auto;
-      font-family: monospace;
-      font-size: 11px;
+      padding: 8px;
+      border: 1px solid #333333;
+      border-radius: 4px;
+      color: #A0A0A0;
+      font: 11px/1.45 Consolas, Menlo, monospace;
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      user-select: text;
     }
-    button {
-      background: #0078d4;
-      color: white;
-      border: none;
-      padding: 6px 12px;
-      border-radius: 3px;
-      cursor: pointer;
-      margin-top: 8px;
-    }
-    button:hover { background: #106ebe; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    button, input { border-radius: 4px; font: inherit; padding: 5px 10px; }
+    button { border: 1px solid #FFD700; background: #000000; color: #FFD700; cursor: pointer; }
+    button.primary { background: #FFD700; color: #000000; font-weight: 600; }
+    button:hover { filter: brightness(1.15); }
+    :focus-visible { outline: 2px solid #FFFFFF; outline-offset: 2px; }
+    .controls label { margin-left: auto; color: #A0A0A0; }
+    input { width: 62px; margin-left: 4px; border: 1px solid #555555; background: #000000; color: #FFFFFF; }
+    footer { color: #A0A0A0; }
+    footer span { color: #FFFFFF; }
   </style>
 </head>
 <body>
-  <div id="status" class="disconnected">Disconnected</div>
-  <div id="log"></div>
-  <button onclick="connect()">Reconnect</button>
+  <header>
+    <div class="brand">Cut to Success</div>
+    <h1>CTS AI Editing Agent</h1>
+  </header>
+
+  <dl>
+    <dt>Claude</dt><dd id="status" class="disconnected" role="status">Starting</dd>
+    <dt>Project</dt><dd id="project">-</dd>
+    <dt>Sequence</dt><dd id="sequence">-</dd>
+    <dt>Format</dt><dd id="format">-</dd>
+    <dt>Video</dt><dd id="videoTracks">-</dd>
+    <dt>Audio</dt><dd id="audioTracks">-</dd>
+    <dt>Last action</dt><dd id="command">None yet</dd>
+  </dl>
+
+  <div id="versionBox" class="notice" hidden><b>Version mismatch</b><span id="versionWarning"></span></div>
+  <div id="errorBox" class="notice" role="alert" hidden><b>Last error</b><span id="error"></span></div>
+
+  <div class="log">
+    <label for="log">Connection log</label>
+    <div id="log" tabindex="0"></div>
+  </div>
+
+  <div class="controls">
+    <button id="reconnect" class="primary">Reconnect</button>
+    <button id="clearLog">Clear log</button>
+    <label>Port<input id="port" type="text" inputmode="numeric"></label>
+  </div>
+
+  <footer>
+    Panel <span id="panelVersion">-</span> &middot; Server <span id="serverVersion">-</span> &middot; Premiere <span id="appVersion">-</span>
+  </footer>
+
   <script src="js/CSInterface.js"></script>
+  <script src="js/version.js"></script>
   <script src="js/main.js"></script>
 </body>
 </html>

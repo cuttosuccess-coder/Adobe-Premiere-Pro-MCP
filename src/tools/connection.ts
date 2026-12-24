@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { isConnected, getPort } from "../bridge.js";
+import { bridgeStatus, getPort } from "../bridge.js";
 
 export function registerConnectionTools(server: McpServer) {
   server.registerTool(
@@ -11,7 +11,7 @@ export function registerConnectionTools(server: McpServer) {
     async () => ({
       content: [{
         type: "text",
-        text: JSON.stringify({ connected: isConnected(), wsPort: getPort() }),
+        text: JSON.stringify({ wsPort: getPort(), ...bridgeStatus() }),
       }],
     })
   );
