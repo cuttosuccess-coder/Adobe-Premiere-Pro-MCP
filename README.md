@@ -92,7 +92,7 @@ Copy `config.example.json` to `config.json` and edit:
 ### Graphics & Captions (18 tools)
 `add_text_graphic` `add_tiktok_caption` `add_caption_sequence` `style_text_graphic` `get_available_mogrts` `import_mogrt` `add_mogrt_to_timeline` `get_mogrt_properties` `set_mogrt_property` `add_color_matte` `add_black_video` `add_bars_and_tone` `add_caption_track` `get_caption_tracks` `get_captions` `add_caption` `update_caption` `remove_caption`
 
-### CTS AI Editing Agent (6 tools)
+### CTS AI Editing Agent (7 tools)
 
 - `cts_probe_media` — inspect local media metadata with FFprobe.
 - `cts_analyze_source_footage` — detect candidate scene boundaries and audio silence intervals with FFmpeg.
