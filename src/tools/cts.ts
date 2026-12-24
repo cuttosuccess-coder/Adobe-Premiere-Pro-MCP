@@ -6,17 +6,26 @@ import { mkdir, writeFile, mkdtemp, readdir, readFile, rm } from "node:fs/promis
 import { homedir } from "node:os";
 import { join, basename } from "node:path";
 import { tmpdir } from "node:os";
-import { toolResult } from "../bridge.js";
+import { bridgeStatus, callPremiere, toolResult, unwrapResult } from "../bridge.js";
 
 const execFileAsync = promisify(execFile);
 
-function parsePremiereResult(value: any): any {
-  if (typeof value !== "string") return value;
-  try { return JSON.parse(value); } catch { return value; }
+// Importing a large file can take longer than the usual 30 seconds.
+const PLACE_TIMEOUT_MS = 120000;
+
+/** Runs a bridge function and turns any kind of failure into { error }. */
+async function askPremiere(functionName: string, args: unknown[] = [], timeoutMs?: number): Promise<any> {
+  try {
+    const result = unwrapResult(await callPremiere(functionName, args, timeoutMs));
+    return result && typeof result === "object" ? result : { error: `Unexpected answer from ${functionName}: ${result}` };
+  } catch (error: any) {
+    return { error: error?.message ?? String(error) };
+  }
 }
 
-function normalizeMediaPath(value: unknown): string {
-  return typeof value === "string" ? value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() : "";
+function framesPerSecond(timebase: unknown): number {
+  const ticksPerFrame = Number(timebase);
+  return ticksPerFrame > 0 ? 254016000000 / ticksPerFrame : NaN;
 }
 
 async function runFfprobe(filePath: string): Promise<any> {
@@ -55,7 +64,75 @@ const blueprintSchema = z.object({
   clips: z.array(clipSchema).min(1),
 });
 
+/** Clips in one blueprint that would land on top of each other. */
+function findOverlaps(clips: z.infer<typeof clipSchema>[], fps: number): string[] {
+  const overlaps: string[] = [];
+  const end = (clip: z.infer<typeof clipSchema>) => clip.timeline_start + clip.source_out - clip.source_in;
+  clips.forEach((a, i) => clips.slice(i + 1).forEach((b, offset) => {
+    const shared = Math.min(end(a), end(b)) - Math.max(a.timeline_start, b.timeline_start);
+    const sameTrack = a.video_track === b.video_track || (a.audio_track !== undefined && a.audio_track === b.audio_track);
+    if (sameTrack && shared > 0.5 / fps) overlaps.push(`Clips ${i + 1} and ${i + offset + 2} overlap on the same track.`);
+  }));
+  return overlaps;
+}
+
 export function registerCtsTools(server: McpServer) {
+  server.registerTool(
+    "cts_bridge_diagnostics",
+    {
+      description: "Check the whole path from Claude to Premiere Pro: server, WebSocket, panel, versions, open project, active sequence, sequence settings and project items. Read-only. Use it first when a Premiere Pro tool fails.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const bridge = bridgeStatus();
+      const checks: Array<{ check: string; status: "pass" | "fail" | "warning" | "skipped"; detail: string }> = [];
+      const add = (check: string, status: "pass" | "fail" | "warning" | "skipped", detail: string) => checks.push({ check, status, detail });
+
+      add("WebSocket connection", bridge.connected ? "pass" : "fail", bridge.connected
+        ? `Connected on port ${bridge.port} for ${bridge.connected_seconds} s`
+        : bridge.port_state === "in_use"
+          ? `Another Claude window is using port ${bridge.port}. Close it, and this one takes over by itself.`
+          : `Nothing is connected on port ${bridge.port}. In Premiere Pro open Window > Extensions > MCP Bridge, and check that the panel shows the same port.`);
+
+      const names = ["CEP panel running", "Versions match", "Project open", "Active sequence", "Sequence settings", "Project items"];
+      if (!bridge.connected) {
+        names.forEach((name) => add(name, "skipped", "Needs the connection"));
+      } else {
+        const [project, sequence, settings, items, ctsReady] = await Promise.all([
+          askPremiere("getProjectInfo"),
+          askPremiere("getActiveSequence"),
+          askPremiere("getSequenceSettings"),
+          askPremiere("getProjectItems", ["", false]),
+          askPremiere("executeScript", ['JSON.stringify({ loaded: typeof ctsPlaceClip === "function" })']),
+        ]);
+        const compatibility = bridge.compatibility!;
+        add("CEP panel running", ctsReady.error ? "fail" : ctsReady.loaded ? "pass" : "warning",
+          ctsReady.error ?? (ctsReady.loaded ? "The panel answers and the CTS functions are loaded" : "The panel answers, but it is an older copy without the CTS functions. Update it, then close and reopen it."));
+        add("Versions match", compatibility.status === "match" ? "pass" : compatibility.status === "incompatible" ? "fail" : "warning", compatibility.message);
+        add("Project open", project.error ? "fail" : "pass", project.error ?? project.name);
+        add("Active sequence", sequence.error ? "fail" : "pass", sequence.error
+          ?? `${sequence.name}: ${sequence.videoTracks?.length} video and ${sequence.audioTracks?.length} audio tracks`);
+        const fps = framesPerSecond(settings.timebase);
+        const settingsOk = !settings.error && settings.frameSizeHorizontal > 0 && settings.frameSizeVertical > 0 && Number.isFinite(fps);
+        add("Sequence settings", settingsOk ? "pass" : "fail", settingsOk
+          ? `${settings.frameSizeHorizontal}x${settings.frameSizeVertical}, ${Number(fps.toFixed(3))} fps`
+          : settings.error ?? "Size or frame rate is missing");
+        add("Project items", Array.isArray(items) ? "pass" : "fail", Array.isArray(items) ? `${items.length} items at the top level` : items.error ?? "Unexpected answer");
+      }
+
+      const failed = checks.filter((c) => c.status === "fail").length;
+      const warnings = checks.filter((c) => c.status === "warning").length;
+      return toolResult({
+        healthy: failed === 0 && warnings === 0,
+        summary: failed ? `${failed} check(s) failed` : warnings ? `Working, with ${warnings} warning(s)` : "Everything works",
+        checks,
+        server_version: bridge.server_version,
+        panel_version: bridge.panel_version,
+      });
+    }
+  );
+
   server.registerTool(
     "cts_probe_media",
     {
@@ -126,11 +203,11 @@ export function registerCtsTools(server: McpServer) {
           duration: clip.source_out - clip.source_in,
           timeline_end: clip.timeline_start + (clip.source_out - clip.source_in),
         }));
-        const invalidRanges = clips.filter((clip) => clip.source_out <= clip.source_in);
+        const warnings = findOverlaps(result.data.clips, result.data.sequence.fps);
         return toolResult({
-          valid: invalidRanges.length === 0,
+          valid: warnings.length === 0,
           blueprint: { ...result.data, clips },
-          warnings: invalidRanges.map((clip) => `Clip ${clip.index}: source_out must be greater than source_in.`),
+          warnings,
           note: "Validation only. No Premiere Pro changes have been made.",
         });
       } catch (error: any) {
@@ -503,21 +580,17 @@ export function registerCtsTools(server: McpServer) {
   server.registerTool(
     "cts_execute_approved_blueprint",
     {
-      description: "Execute an explicitly approved CTS edit blueprint in the currently active Premiere Pro sequence. The user must set approved=true. Imports source files, resolves project items, and inserts clips using the existing Premiere bridge. This is a mutating operation; review the blueprint and confirm approval before calling.",
+      description: "Place the clips of an approved CTS edit blueprint in the active Premiere Pro sequence. Show the user the exact blueprint and set approved=true only after they agree to it. Everything is checked first, and nothing changes if a file is missing, a track is locked or missing, or the space is taken. Clips go only on empty track space, so existing clips are never moved or replaced. Sound is placed only when a clip has audio_track. Does not save or export.",
       inputSchema: {
         blueprint_json: z.string().min(2).describe("Complete JSON edit blueprint previously returned by cts_generate_edit_blueprint or saved by cts_save_edit_blueprint"),
         approved: z.boolean().describe("Explicit user approval to modify the active Premiere Pro project and timeline"),
         sequence_name: z.string().optional().describe("Optional expected active sequence name; if supplied, execution stops if the active sequence name differs"),
       },
+      annotations: { destructiveHint: true },
     },
     async ({ blueprint_json, approved, sequence_name }) => {
       if (!approved) {
         return toolResult({ executed: false, error: "Approval required. Set approved=true only after the user has reviewed and approved this exact blueprint." });
-      }
-
-      const { isConnected, callPremiere } = await import("../bridge.js");
-      if (!isConnected()) {
-        return toolResult({ executed: false, error: "Premiere Pro is not connected. Open the MCP Bridge panel in Premiere Pro first." });
       }
 
       let blueprint: z.infer<typeof blueprintSchema>;
@@ -532,10 +605,14 @@ export function registerCtsTools(server: McpServer) {
         return toolResult({ executed: false, error: "Blueprint is not valid JSON.", detail: error?.message ?? String(error) });
       }
 
-      const activeRaw = await callPremiere("getActiveSequence");
-      const active = parsePremiereResult(activeRaw);
-      if (!active || active.error || typeof active.name !== "string") {
-        return toolResult({ executed: false, error: "Could not verify the active Premiere Pro sequence.", active_sequence: active });
+      const overlaps = findOverlaps(blueprint.clips, blueprint.sequence.fps);
+      if (overlaps.length) {
+        return toolResult({ executed: false, error: "Blueprint clips overlap each other. No clips were added.", problems: overlaps });
+      }
+
+      const active = await askPremiere("getActiveSequence");
+      if (active.error || typeof active.name !== "string") {
+        return toolResult({ executed: false, error: "Could not verify the active Premiere Pro sequence.", detail: active.error ?? active });
       }
       if (sequence_name && active.name !== sequence_name) {
         return toolResult({ executed: false, error: "Active sequence does not match the approved target.", expected: sequence_name, actual: active.name });
@@ -545,10 +622,7 @@ export function registerCtsTools(server: McpServer) {
       // and timebase (ticks per frame), not a nested settings object or an fps field.
       const width = Number(active.frameSizeHorizontal);
       const height = Number(active.frameSizeVertical);
-      const ticksPerFrame = Number(active.timebase);
-      const fps = Number.isFinite(ticksPerFrame) && ticksPerFrame > 0
-        ? 254016000000 / ticksPerFrame
-        : NaN;
+      const fps = framesPerSecond(active.timebase);
       if (!Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(fps)) {
         return toolResult({ executed: false, error: "Could not verify active sequence dimensions and frame rate. No clips were added.", active_sequence: active });
       }
@@ -560,84 +634,49 @@ export function registerCtsTools(server: McpServer) {
           actual: { width, height, fps },
         });
       }
-      const videoTrackCount = Array.isArray(active.videoTracks) ? active.videoTracks.length : 0;
-      const audioTrackCount = Array.isArray(active.audioTracks) ? active.audioTracks.length : 0;
-      for (const [index, clip] of blueprint.clips.entries()) {
-        if (clip.video_track >= videoTrackCount) {
-          return toolResult({ executed: false, error: `Clip ${index + 1} targets missing video track V${clip.video_track + 1}; no clips were added.`, available_video_tracks: videoTrackCount });
-        }
-        if (active.videoTracks[clip.video_track]?.locked) {
-          return toolResult({ executed: false, error: `Clip ${index + 1} targets locked video track V${clip.video_track + 1}; no clips were added.` });
-        }
-        if (clip.audio_track !== undefined) {
-          if (clip.audio_track >= audioTrackCount) {
-            return toolResult({ executed: false, error: `Clip ${index + 1} targets missing audio track A${clip.audio_track + 1}; no clips were added.`, available_audio_tracks: audioTrackCount });
-          }
-          if (active.audioTracks[clip.audio_track]?.locked) {
-            return toolResult({ executed: false, error: `Clip ${index + 1} targets locked audio track A${clip.audio_track + 1}; no clips were added.` });
-          }
-        }
+      // Both checks only read, so a problem found here leaves the project untouched.
+      const sources = [...new Set(blueprint.clips.map((clip) => clip.source))];
+      const media = await askPremiere("ctsCheckMedia", [JSON.stringify(sources)]);
+      if (media.error || !media.ok) {
+        return toolResult({ executed: false, stage: "media", error: media.error ?? "Some media files were not found. No clips were added.", missing: media.missing });
+      }
+      // Premiere Pro accepts a range past the end of the file and shows nothing there.
+      const lengths = await Promise.all(sources.map((source) => runFfprobe(source).then(
+        (data) => Number(data.format?.duration) || Infinity,
+        () => null,
+      )));
+      const tooLong = blueprint.clips.flatMap((clip, index) => {
+        const length = lengths[sources.indexOf(clip.source)];
+        return length !== null && clip.source_out > length + 1 / fps
+          ? [`Clip ${index + 1}: source_out ${clip.source_out} is past the end of the file (${length.toFixed(2)} s).`]
+          : [];
+      });
+      if (tooLong.length) {
+        return toolResult({ executed: false, stage: "media", error: "Some clips run past the end of their files. No clips were added.", problems: tooLong });
+      }
+      const unmeasured = sources.filter((_, index) => lengths[index] === null);
+
+      const space = await askPremiere("ctsCheckPlacements", [active.id, JSON.stringify(blueprint.clips)]);
+      if (space.error || !space.ok) {
+        return toolResult({ executed: false, stage: "timeline_check", error: space.error ?? "Some clips cannot be placed. No clips were added.", problems: space.problems });
       }
 
-      const uniqueSources = [...new Set(blueprint.clips.map((clip) => clip.source))];
-      const imported = parsePremiereResult(await callPremiere("importMedia", [JSON.stringify(uniqueSources), "", false]));
-      if (imported?.error || imported?.success === false) {
-        return toolResult({ executed: false, stage: "import", error: "Premiere Pro reported an import error.", detail: imported });
-      }
-
-      const resolved = new Map<string, string>();
-      for (const source of uniqueSources) {
-        const result = parsePremiereResult(await callPremiere("findProjectItems", [basename(source), "clip"]));
-        const items = Array.isArray(result) ? result : result?.items;
-        const candidates = Array.isArray(items) ? items.filter((item: any) => item?.nodeId) : [];
-        let verified: any[] = [];
-        for (const candidate of candidates) {
-          const info = parsePremiereResult(await callPremiere("getProjectItemInfo", [candidate.nodeId]));
-          if (info?.mediaPath && normalizeMediaPath(info.mediaPath) === normalizeMediaPath(source)) {
-            verified.push({ ...candidate, info });
-          }
-        }
-        if (verified.length !== 1) {
-          return toolResult({
-            executed: false,
-            stage: "resolve",
-            error: verified.length > 1
-              ? "More than one Premiere project item resolved to this source path."
-              : "Could not verify an imported Premiere project item against the exact source media path. No timeline clips have been inserted.",
-            source,
-            candidate_count: candidates.length,
-            verified_count: verified.length,
-            search_result: result,
-          });
-        }
-        resolved.set(source, verified[0].nodeId);
-      }
-
-      const inserted: Array<{ source: string; timeline_start: number; track: number; result: any }> = [];
+      const inserted: Array<Record<string, unknown>> = [];
       for (const clip of blueprint.clips) {
-        try {
-          const videoResult = parsePremiereResult(await callPremiere("addClipToTimeline", [
-            resolved.get(clip.source), clip.video_track, clip.timeline_start, "video", clip.source_in, clip.source_out,
-          ]));
-          if (videoResult?.error || videoResult?.success === false) throw new Error(JSON.stringify(videoResult));
-          inserted.push({ source: clip.source, timeline_start: clip.timeline_start, track: clip.video_track, result: videoResult });
-
-          if (clip.audio_track !== undefined) {
-            const audioResult = parsePremiereResult(await callPremiere("addClipToTimeline", [
-              resolved.get(clip.source), clip.audio_track, clip.timeline_start, "audio", clip.source_in, clip.source_out,
-            ]));
-            if (audioResult?.error || audioResult?.success === false) throw new Error(JSON.stringify(audioResult));
-          }
-        } catch (error: any) {
+        const result = await askPremiere("ctsPlaceClip", [active.id, JSON.stringify({ ...clip, source_length: lengths[sources.indexOf(clip.source)] ?? undefined })], PLACE_TIMEOUT_MS);
+        if (!result.error) {
+          inserted.push({ source: clip.source, timeline_start: clip.timeline_start, track: clip.video_track, audio_track: clip.audio_track, result });
+        }
+        if (result.error || result.audio_error) {
           return toolResult({
             executed: false,
             partial: inserted.length > 0,
             stage: "timeline_insert",
-            error: error?.message ?? String(error),
+            error: result.error ?? result.audio_error,
             inserted_count: inserted.length,
             inserted,
             remaining_clips: blueprint.clips.length - inserted.length,
-            warning: "Premiere may contain a partial edit. Review the timeline and use Undo if necessary.",
+            warning: "Stopped here. Review the timeline, and use Undo in Premiere Pro to remove what was placed.",
           });
         }
       }
@@ -647,7 +686,8 @@ export function registerCtsTools(server: McpServer) {
         inserted_count: inserted.length,
         sequence: active.name,
         inserted,
-        note: "Clips inserted. Review timing, track placement, linked audio and sequence appearance before saving or exporting.",
+        warnings: unmeasured.map((source) => `FFprobe could not measure ${source}, so its clips were not checked against its length.`),
+        note: "Clips placed. The project was not saved. Review timing, tracks and sound before saving or exporting.",
       });
     }
   );
