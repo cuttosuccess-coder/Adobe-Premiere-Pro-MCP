@@ -13,6 +13,7 @@ import { registerGraphicsTools } from "./graphics.js";
 import { registerPlaybackTools } from "./playback.js";
 import { registerScriptingTools } from "./scripting.js";
 import { registerAiTools } from "./ai.js";
+import { registerCtsTools } from "./cts.js";
 
 export function registerAllTools(server: McpServer) {
   registerConnectionTools(server);
@@ -29,4 +30,5 @@ export function registerAllTools(server: McpServer) {
   registerPlaybackTools(server);
   registerScriptingTools(server);
   registerAiTools(server);
+  registerCtsTools(server);
 }
