@@ -274,4 +274,122 @@ export function registerCtsTools(server: McpServer) {
     }
   );
 
+
+  server.registerTool(
+    "cts_analyze_source_footage",
+    {
+      description: "Analyse local source footage for editing preparation. Uses FFprobe for media metadata, FFmpeg scene-change detection for candidate shot boundaries, and silence detection for audio gaps. Returns candidate shot ranges and silence intervals; it does not modify media or Premiere timelines. Requires FFmpeg and FFprobe.",
+      inputSchema: {
+        file_path: z.string().min(1).describe("Absolute path to a local source video"),
+        scene_threshold: z.number().min(0.05).max(0.95).default(0.35).describe("FFmpeg scene-change threshold; higher values detect only stronger visual changes"),
+        silence_noise_db: z.number().min(-80).max(-10).default(-35).describe("Audio silence threshold in dB"),
+        silence_min_seconds: z.number().min(0.1).max(5).default(0.5).describe("Minimum silence duration to report"),
+        max_boundaries: z.number().int().min(1).max(200).default(80).describe("Maximum number of scene boundaries returned"),
+      },
+    },
+    async ({ file_path, scene_threshold, silence_noise_db, silence_min_seconds, max_boundaries }) => {
+      try {
+        const metadata = await runFfprobe(file_path);
+        const duration = Number(metadata.format?.duration ?? 0);
+        if (!duration || duration <= 0) {
+          return toolResult({ error: "Could not determine source footage duration." });
+        }
+        const streams = metadata.streams ?? [];
+        const hasVideo = streams.some((stream: any) => stream.codec_type === "video");
+        const hasAudio = streams.some((stream: any) => stream.codec_type === "audio");
+        const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg";
+        let sceneLog = "";
+        let silenceLog = "";
+
+        if (hasVideo) {
+          try {
+            const result = await execFileAsync(ffmpeg, [
+              "-hide_banner", "-loglevel", "info", "-i", file_path,
+              "-vf", `select=gt(scene\\,${scene_threshold}),showinfo`,
+              "-an", "-f", "null", "-",
+            ], { windowsHide: true, maxBuffer: 30 * 1024 * 1024 });
+            sceneLog = result.stderr ?? "";
+          } catch (error: any) {
+            sceneLog = error?.stderr ?? "";
+            if (!sceneLog) throw error;
+          }
+        }
+
+        if (hasAudio) {
+          try {
+            const result = await execFileAsync(ffmpeg, [
+              "-hide_banner", "-nostats", "-i", file_path,
+              "-af", `silencedetect=noise=${silence_noise_db}dB:d=${silence_min_seconds}`,
+              "-vn", "-f", "null", "-",
+            ], { windowsHide: true, maxBuffer: 30 * 1024 * 1024 });
+            silenceLog = result.stderr ?? "";
+          } catch (error: any) {
+            silenceLog = error?.stderr ?? "";
+            if (!silenceLog) throw error;
+          }
+        }
+
+        const boundaryTimes = [...sceneLog.matchAll(/pts_time:([0-9]+(?:\\.[0-9]+)?)/g)]
+          .map((match) => Number(match[1]))
+          .filter((time) => Number.isFinite(time) && time > 0 && time < duration)
+          .filter((time, index, all) => index === 0 || time - all[index - 1] > 0.05)
+          .slice(0, max_boundaries);
+
+        const silences: Array<{ start: number; end?: number; duration?: number }> = [];
+        let openSilence: number | undefined;
+        for (const match of silenceLog.matchAll(/silence_start: ([0-9]+(?:\\.[0-9]+)?)/g)) {
+          openSilence = Number(match[1]);
+        }
+        const events = [...silenceLog.matchAll(/silence_(start|end): ([0-9]+(?:\\.[0-9]+)?)/g)];
+        for (const event of events) {
+          const time = Number(event[2]);
+          if (event[1] === "start") {
+            openSilence = time;
+          } else if (openSilence !== undefined) {
+            silences.push({ start: openSilence, end: time, duration: Math.max(0, time - openSilence) });
+            openSilence = undefined;
+          }
+        }
+        if (openSilence !== undefined) {
+          silences.push({ start: openSilence });
+        }
+
+        const shotBoundaries = [0, ...boundaryTimes, duration];
+        const candidateShots = shotBoundaries.slice(0, -1).map((start, index) => ({
+          shot_number: index + 1,
+          start,
+          end: shotBoundaries[index + 1],
+          duration: Math.max(0, shotBoundaries[index + 1] - start),
+        })).filter((shot) => shot.duration > 0);
+
+        return toolResult({
+          file: basename(file_path),
+          path: file_path,
+          duration_seconds: duration,
+          video: {
+            detected: hasVideo,
+            scene_threshold,
+            candidate_boundary_count: boundaryTimes.length,
+            candidate_boundaries_seconds: boundaryTimes,
+            candidate_shots: candidateShots,
+          },
+          audio: {
+            detected: hasAudio,
+            silence_noise_db,
+            silence_min_seconds,
+            silence_intervals: silences,
+          },
+          note: "Scene boundaries are FFmpeg visual-change candidates, not guaranteed editorial cuts. Silence detection does not transcribe speech or identify music/SFX.",
+          next_step: "Use the candidate ranges to select shots, then run CTS Vision on selected excerpts or a contact sheet for visual descriptions.",
+        });
+      } catch (error: any) {
+        return toolResult({
+          error: "CTS could not analyse source footage.",
+          detail: error?.message ?? String(error),
+          hint: "Confirm the media path and that FFmpeg/FFprobe are installed and available on PATH.",
+        });
+      }
+    }
+  );
+
 }
