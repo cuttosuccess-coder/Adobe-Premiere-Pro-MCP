@@ -10,6 +10,15 @@ import { toolResult } from "../bridge.js";
 
 const execFileAsync = promisify(execFile);
 
+function parsePremiereResult(value: any): any {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
+function normalizeMediaPath(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\\\\/g, "/").replace(/\\/+$/, "").toLowerCase() : "";
+}
+
 async function runFfprobe(filePath: string): Promise<any> {
   const executable = process.env.FFPROBE_PATH || "ffprobe";
   const { stdout } = await execFileAsync(executable, [
@@ -449,6 +458,9 @@ export function registerCtsTools(server: McpServer) {
         const raw = (payload.content ?? []).filter((block: any) => block.type === "text").map((block: any) => block.text).join("\n").trim();
         const jsonText = raw.startsWith("```") ? raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "") : raw;
         const parsed = JSON.parse(jsonText);
+        if (parsed && Array.isArray(parsed.clips) && parsed.clips.length === 0) {
+          return toolResult({ generated: false, error: "The available source analysis is insufficient to create a safe edit.", explanation: parsed.description ?? "No clips were selected.", note: "No executable blueprint was created and no Premiere Pro changes have been made." });
+        }
         const validated = blueprintSchema.safeParse(parsed);
         if (!validated.success) {
           return toolResult({
@@ -520,74 +532,101 @@ export function registerCtsTools(server: McpServer) {
         return toolResult({ executed: false, error: "Blueprint is not valid JSON.", detail: error?.message ?? String(error) });
       }
 
-      const active = await callPremiere("getActiveSequence");
-      if (!active || active.error || active.name === undefined) {
+      const activeRaw = await callPremiere("getActiveSequence");
+      const active = parsePremiereResult(activeRaw);
+      if (!active || active.error || typeof active.name !== "string") {
         return toolResult({ executed: false, error: "Could not verify the active Premiere Pro sequence.", active_sequence: active });
       }
       if (sequence_name && active.name !== sequence_name) {
         return toolResult({ executed: false, error: "Active sequence does not match the approved target.", expected: sequence_name, actual: active.name });
       }
-      const settings = active.settings ?? active;
-      const width = Number(settings.videoFrameWidth ?? settings.width ?? settings.frameWidth);
-      const height = Number(settings.videoFrameHeight ?? settings.height ?? settings.frameHeight);
-      const fpsRaw = settings.videoFrameRate ?? settings.frameRate ?? settings.fps;
-      const fps = typeof fpsRaw === "object" && fpsRaw !== null
-        ? (Number(fpsRaw.numerator) / Number(fpsRaw.denominator))
-        : Number(fpsRaw);
-      if (Number.isFinite(width) && Number.isFinite(height) && Number.isFinite(fps)) {
-        if (width !== blueprint.sequence.width || height !== blueprint.sequence.height || Math.abs(fps - blueprint.sequence.fps) > 0.01) {
-          return toolResult({
-            executed: false,
-            error: "Active sequence settings do not match the approved blueprint. No clips were added.",
-            expected: blueprint.sequence,
-            actual: { width, height, fps },
-          });
-        }
-      } else {
+
+      // Premiere's ExtendScript bridge returns frameSizeHorizontal/frameSizeVertical
+      // and timebase (ticks per frame), not a nested settings object or an fps field.
+      const width = Number(active.frameSizeHorizontal);
+      const height = Number(active.frameSizeVertical);
+      const ticksPerFrame = Number(active.timebase);
+      const fps = Number.isFinite(ticksPerFrame) && ticksPerFrame > 0
+        ? 254016000000 / ticksPerFrame
+        : NaN;
+      if (!Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(fps)) {
         return toolResult({ executed: false, error: "Could not verify active sequence dimensions and frame rate. No clips were added.", active_sequence: active });
+      }
+      if (width !== blueprint.sequence.width || height !== blueprint.sequence.height || Math.abs(fps - blueprint.sequence.fps) > 0.01) {
+        return toolResult({
+          executed: false,
+          error: "Active sequence settings do not match the approved blueprint. No clips were added.",
+          expected: blueprint.sequence,
+          actual: { width, height, fps },
+        });
+      }
+      const videoTrackCount = Array.isArray(active.videoTracks) ? active.videoTracks.length : 0;
+      const audioTrackCount = Array.isArray(active.audioTracks) ? active.audioTracks.length : 0;
+      for (const [index, clip] of blueprint.clips.entries()) {
+        if (clip.video_track >= videoTrackCount) {
+          return toolResult({ executed: false, error: `Clip ${index + 1} targets missing video track V${clip.video_track + 1}; no clips were added.`, available_video_tracks: videoTrackCount });
+        }
+        if (active.videoTracks[clip.video_track]?.locked) {
+          return toolResult({ executed: false, error: `Clip ${index + 1} targets locked video track V${clip.video_track + 1}; no clips were added.` });
+        }
+        if (clip.audio_track !== undefined) {
+          if (clip.audio_track >= audioTrackCount) {
+            return toolResult({ executed: false, error: `Clip ${index + 1} targets missing audio track A${clip.audio_track + 1}; no clips were added.`, available_audio_tracks: audioTrackCount });
+          }
+          if (active.audioTracks[clip.audio_track]?.locked) {
+            return toolResult({ executed: false, error: `Clip ${index + 1} targets locked audio track A${clip.audio_track + 1}; no clips were added.` });
+          }
+        }
       }
 
       const uniqueSources = [...new Set(blueprint.clips.map((clip) => clip.source))];
-      const imported = await callPremiere("importMedia", [JSON.stringify(uniqueSources), "", false]);
-      if (imported?.error) {
+      const imported = parsePremiereResult(await callPremiere("importMedia", [JSON.stringify(uniqueSources), "", false]));
+      if (imported?.error || imported?.success === false) {
         return toolResult({ executed: false, stage: "import", error: "Premiere Pro reported an import error.", detail: imported });
       }
 
       const resolved = new Map<string, string>();
       for (const source of uniqueSources) {
-        const result = await callPremiere("findProjectItems", [basename(source), "clip"]);
-        const items = result?.items ?? result;
-        const match = Array.isArray(items)
-          ? items.find((item: any) => item.path === source || item.mediaPath === source || item.filePath === source)
-          : undefined;
-        const fallback = Array.isArray(items) && items.length === 1 ? items[0] : undefined;
-        const nodeId = match?.nodeId ?? fallback?.nodeId;
-        if (!nodeId) {
+        const result = parsePremiereResult(await callPremiere("findProjectItems", [basename(source), "clip"]));
+        const items = Array.isArray(result) ? result : result?.items;
+        const candidates = Array.isArray(items) ? items.filter((item: any) => item?.nodeId) : [];
+        let verified: any[] = [];
+        for (const candidate of candidates) {
+          const info = parsePremiereResult(await callPremiere("getProjectItemInfo", [candidate.nodeId]));
+          if (info?.mediaPath && normalizeMediaPath(info.mediaPath) === normalizeMediaPath(source)) {
+            verified.push({ ...candidate, info });
+          }
+        }
+        if (verified.length !== 1) {
           return toolResult({
             executed: false,
             stage: "resolve",
-            error: "Could not unambiguously resolve an imported source to a Premiere project item. No timeline clips have been inserted.",
+            error: verified.length > 1
+              ? "More than one Premiere project item resolved to this source path."
+              : "Could not verify an imported Premiere project item against the exact source media path. No timeline clips have been inserted.",
             source,
+            candidate_count: candidates.length,
+            verified_count: verified.length,
             search_result: result,
           });
         }
-        resolved.set(source, nodeId);
+        resolved.set(source, verified[0].nodeId);
       }
 
       const inserted: Array<{ source: string; timeline_start: number; track: number; result: any }> = [];
       for (const clip of blueprint.clips) {
         try {
-          const videoResult = await callPremiere("addClipToTimeline", [
+          const videoResult = parsePremiereResult(await callPremiere("addClipToTimeline", [
             resolved.get(clip.source), clip.video_track, clip.timeline_start, "video", clip.source_in, clip.source_out,
-          ]);
-          if (videoResult?.error) throw new Error(JSON.stringify(videoResult));
+          ]));
+          if (videoResult?.error || videoResult?.success === false) throw new Error(JSON.stringify(videoResult));
           inserted.push({ source: clip.source, timeline_start: clip.timeline_start, track: clip.video_track, result: videoResult });
 
           if (clip.audio_track !== undefined) {
-            const audioResult = await callPremiere("addClipToTimeline", [
+            const audioResult = parsePremiereResult(await callPremiere("addClipToTimeline", [
               resolved.get(clip.source), clip.audio_track, clip.timeline_start, "audio", clip.source_in, clip.source_out,
-            ]);
-            if (audioResult?.error) throw new Error(JSON.stringify(audioResult));
+            ]));
+            if (audioResult?.error || audioResult?.success === false) throw new Error(JSON.stringify(audioResult));
           }
         } catch (error: any) {
           return toolResult({
