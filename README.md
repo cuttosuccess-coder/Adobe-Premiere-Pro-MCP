@@ -92,11 +92,12 @@ Copy `config.example.json` to `config.json` and edit:
 ### Graphics & Captions (18 tools)
 `add_text_graphic` `add_tiktok_caption` `add_caption_sequence` `style_text_graphic` `get_available_mogrts` `import_mogrt` `add_mogrt_to_timeline` `get_mogrt_properties` `set_mogrt_property` `add_color_matte` `add_black_video` `add_bars_and_tone` `add_caption_track` `get_caption_tracks` `get_captions` `add_caption` `update_caption` `remove_caption`
 
-### CTS AI Editing Agent (7 tools)
+### CTS AI Editing Agent (8 tools)
 
 - `cts_probe_media` — inspect local media metadata with FFprobe.
 - `cts_analyze_source_footage` — detect candidate scene boundaries and audio silence intervals with FFmpeg.
 - `cts_generate_edit_blueprint` — generate a reviewable first-pass timeline plan from reference analysis, source shot ranges and a creative brief.
+- `cts_execute_approved_blueprint` — insert clips into the active Premiere sequence after explicit approval and sequence-settings checks.
 - `cts_validate_edit_blueprint` — validate a proposed edit plan without changing Premiere.
 - `cts_save_edit_blueprint` — save a validated JSON edit plan locally.
 - `cts_analyze_reference_video` — sample frames with FFmpeg and analyse visual editing style with the Anthropic vision API.
