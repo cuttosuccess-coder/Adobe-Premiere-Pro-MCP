@@ -29,6 +29,9 @@ const clipSchema = z.object({
   video_track: z.number().int().min(0).default(0),
   audio_track: z.number().int().min(0).optional(),
   notes: z.string().optional(),
+}).refine((clip) => clip.source_out > clip.source_in, {
+  message: "source_out must be greater than source_in",
+  path: ["source_out"],
 });
 
 const blueprintSchema = z.object({
