@@ -92,6 +92,27 @@ Copy `config.example.json` to `config.json` and edit:
 ### Graphics & Captions (18 tools)
 `add_text_graphic` `add_tiktok_caption` `add_caption_sequence` `style_text_graphic` `get_available_mogrts` `import_mogrt` `add_mogrt_to_timeline` `get_mogrt_properties` `set_mogrt_property` `add_color_matte` `add_black_video` `add_bars_and_tone` `add_caption_track` `get_caption_tracks` `get_captions` `add_caption` `update_caption` `remove_caption`
 
+### CTS AI Editing Agent (8 tools)
+
+- `cts_probe_media` — inspect local media metadata with FFprobe.
+- `cts_analyze_source_footage` — detect candidate scene boundaries and audio silence intervals with FFmpeg.
+- `cts_generate_edit_blueprint` — generate a reviewable first-pass timeline plan from reference analysis, source shot ranges and a creative brief.
+- `cts_execute_approved_blueprint` — insert clips into the active Premiere sequence after explicit approval and sequence-settings checks.
+- `cts_validate_edit_blueprint` — validate a proposed edit plan without changing Premiere.
+- `cts_save_edit_blueprint` — save a validated JSON edit plan locally.
+- `cts_analyze_reference_video` — sample frames with FFmpeg and analyse visual editing style with the Anthropic vision API.
+
+CTS Vision configuration (set these in the environment used to launch the MCP server; never commit API keys):
+
+| Environment variable | Purpose |
+| --- | --- |
+| `ANTHROPIC_API_KEY` | Anthropic API key |
+| `CTS_ANTHROPIC_MODEL` | Anthropic model identifier enabled for your API account |
+| `FFMPEG_PATH` | Optional full path to `ffmpeg.exe` if it is not on PATH |
+| `FFPROBE_PATH` | Optional full path to `ffprobe.exe` if it is not on PATH |
+
+Source-footage analysis returns candidate visual-change boundaries, not guaranteed editorial cuts. Silence detection does not transcribe speech or identify music/SFX. Reference analysis is based on sampled still frames, so exact motion and audio events are not guaranteed. Use footage you have the right to analyse.
+
 ### AI (3 tools)
 `elevenlabs_list_voices` `elevenlabs_generate_speech` `elevenlabs_generate_captions_voice`
 

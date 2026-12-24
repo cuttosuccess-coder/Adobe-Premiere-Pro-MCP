@@ -24,6 +24,9 @@ test("server starts and registers its tools", async (t) => {
   assert.ok(tools.length >= 170, `expected 170+ tools, got ${tools.length}`);
   const names = tools.map((tool) => tool.name);
   assert.equal(new Set(names).size, names.length, "tool names must be unique");
+  for (const name of ["cts_probe_media", "cts_validate_edit_blueprint", "cts_save_edit_blueprint", "cts_analyze_reference_video", "cts_analyze_source_footage", "cts_generate_edit_blueprint", "cts_execute_approved_blueprint"]) {
+    assert.ok(names.includes(name), `missing CTS tool: ${name}`);
+  }
   for (const tool of tools) {
     assert.ok(tool.description, `${tool.name} has no description`);
     assert.equal(tool.inputSchema.type, "object", `${tool.name} input schema is not an object`);
