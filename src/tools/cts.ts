@@ -392,4 +392,99 @@ export function registerCtsTools(server: McpServer) {
     }
   );
 
+
+  server.registerTool(
+    "cts_generate_edit_blueprint",
+    {
+      description: "Generate a draft Premiere Pro edit blueprint from a reference-style analysis, source-footage analysis JSON and creative brief using the Anthropic API. It only creates a plan; it does not modify Premiere. Generated source ranges are checked against detected source shot ranges before returning.",
+      inputSchema: {
+        reference_analysis: z.string().min(20).max(20000).describe("Text report returned by cts_analyze_reference_video"),
+        source_analysis_json: z.string().min(2).max(30000).describe("JSON report returned by cts_analyze_source_footage"),
+        creative_brief: z.string().min(10).max(5000).describe("Describe the intended video, audience, platform, duration, mood and priorities"),
+        sequence_width: z.number().int().min(1).max(8192).default(1920),
+        sequence_height: z.number().int().min(1).max(8192).default(1080),
+        sequence_fps: z.number().positive().max(240).default(30),
+        max_clips: z.number().int().min(1).max(40).default(20),
+      },
+    },
+    async ({ reference_analysis, source_analysis_json, creative_brief, sequence_width, sequence_height, sequence_fps, max_clips }) => {
+      const apiKey = process.env.ANTHROPIC_API_KEY;
+      const model = process.env.CTS_ANTHROPIC_MODEL;
+      if (!apiKey || !model) {
+        return toolResult({ error: "CTS Director is not configured.", required_environment: ["ANTHROPIC_API_KEY", "CTS_ANTHROPIC_MODEL"] });
+      }
+
+      try {
+        const sourceReport = JSON.parse(source_analysis_json);
+        const sourcePath = sourceReport.path;
+        const shots = sourceReport.video?.candidate_shots;
+        const sourceDuration = Number(sourceReport.duration_seconds);
+        if (typeof sourcePath !== "string" || !Array.isArray(shots) || !shots.length || !Number.isFinite(sourceDuration) || sourceDuration <= 0) {
+          return toolResult({ error: "Source analysis JSON is missing a valid path, duration or candidate_shots array. Run cts_analyze_source_footage first." });
+        }
+
+        const prompt = [
+          "You are CTS Director, an assistant editor creating a conservative first-pass edit plan.",
+          "Use the reference report only to infer editing style and structure. Use ONLY the supplied source file and candidate shot ranges for clip selection.",
+          "Do not invent source paths, source timecodes, footage content, audio events, transitions or effects. If the supplied information is insufficient, return a JSON object with an empty clips array and explain the limitation in description.",
+          "Choose source ranges from candidate_shots. Each clip source_in and source_out must be inside one supplied candidate shot and source_out must be greater than source_in.",
+          "Create a coherent, chronological timeline with non-overlapping sequential timeline_start values. Avoid using the same source range repeatedly unless the brief explicitly asks for repetition.",
+          "Return ONLY valid JSON matching this schema: { name: string, description: string, sequence: { width: number, height: number, fps: number }, clips: [{ source: string, timeline_start: number, source_in: number, source_out: number, video_track: number, audio_track?: number, notes?: string }] }.",
+          `Creative brief: ${creative_brief}`,
+          `Reference analysis:\n${reference_analysis}`,
+          `Source analysis JSON:\n${JSON.stringify(sourceReport)}`,
+          `Sequence: ${sequence_width}x${sequence_height} at ${sequence_fps} fps. Maximum clips: ${max_clips}.`,
+        ].join("\n\n");
+
+        const response = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
+          body: JSON.stringify({ model, max_tokens: 3500, messages: [{ role: "user", content: prompt }] }),
+        });
+        const responseText = await response.text();
+        if (!response.ok) {
+          return toolResult({ error: `Anthropic API request failed: ${response.status}`, detail: responseText.slice(0, 3000) });
+        }
+        const payload = JSON.parse(responseText);
+        const raw = (payload.content ?? []).filter((block: any) => block.type === "text").map((block: any) => block.text).join("\n").trim();
+        const jsonText = raw.startsWith("```") ? raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "") : raw;
+        const parsed = JSON.parse(jsonText);
+        const validated = blueprintSchema.safeParse(parsed);
+        if (!validated.success) {
+          return toolResult({
+            generated: false,
+            error: "The model returned a blueprint that did not pass schema validation.",
+            issues: validated.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })),
+            raw_response: raw.slice(0, 5000),
+          });
+        }
+
+        const allowedRanges = shots.map((shot: any) => ({ start: Number(shot.start), end: Number(shot.end) }));
+        const problems: string[] = [];
+        for (const [index, clip] of validated.data.clips.entries()) {
+          if (clip.source !== sourcePath) problems.push(`Clip ${index + 1} uses an unapproved source path.`);
+          if (clip.source_out > sourceDuration) problems.push(`Clip ${index + 1} ends beyond source duration.`);
+          const fitsShot = allowedRanges.some((range: any) => clip.source_in >= range.start && clip.source_out <= range.end);
+          if (!fitsShot) problems.push(`Clip ${index + 1} does not fit inside a detected candidate shot range.`);
+        }
+        if (validated.data.clips.length > max_clips) problems.push(`Blueprint exceeds the maximum of ${max_clips} clips.`);
+        if (validated.data.sequence.width !== sequence_width || validated.data.sequence.height !== sequence_height || validated.data.sequence.fps !== sequence_fps) {
+          problems.push("Blueprint sequence settings do not match the requested settings.");
+        }
+        if (problems.length) {
+          return toolResult({ generated: false, error: "Blueprint failed source-range checks.", problems, draft: validated.data, note: "No Premiere Pro changes have been made." });
+        }
+
+        return toolResult({
+          generated: true,
+          blueprint: validated.data,
+          clip_count: validated.data.clips.length,
+          note: "Draft only. Review the clip choices and timings, then save with cts_save_edit_blueprint. No Premiere Pro changes have been made.",
+        });
+      } catch (error: any) {
+        return toolResult({ generated: false, error: "CTS Director could not generate a valid blueprint.", detail: error?.message ?? String(error) });
+      }
+    }
+  );
+
 }
