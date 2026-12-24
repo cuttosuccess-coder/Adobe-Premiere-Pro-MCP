@@ -16,7 +16,7 @@ function parsePremiereResult(value: any): any {
 }
 
 function normalizeMediaPath(value: unknown): string {
-  return typeof value === "string" ? value.replace(/\\\\/g, "/").replace(/\\/+$/, "").toLowerCase() : "";
+  return typeof value === "string" ? value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() : "";
 }
 
 async function runFfprobe(filePath: string): Promise<any> {
