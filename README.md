@@ -92,7 +92,7 @@ Copy `config.example.json` to `config.json` and edit:
 ### Graphics & Captions (18 tools)
 `add_text_graphic` `add_tiktok_caption` `add_caption_sequence` `style_text_graphic` `get_available_mogrts` `import_mogrt` `add_mogrt_to_timeline` `get_mogrt_properties` `set_mogrt_property` `add_color_matte` `add_black_video` `add_bars_and_tone` `add_caption_track` `get_caption_tracks` `get_captions` `add_caption` `update_caption` `remove_caption`
 
-### AI (3 tools)
+### CTS AI Editing Agent (4 tools)\n\n- `cts_probe_media` — inspect local media metadata with FFprobe.\n- `cts_validate_edit_blueprint` — validate a proposed edit plan without changing Premiere.\n- `cts_save_edit_blueprint` — save a validated JSON edit plan locally.\n- `cts_analyze_reference_video` — sample frames with FFmpeg and analyse the visual editing style with the Anthropic vision API.\n\nCTS Vision configuration (set these in the environment used to launch the MCP server; never commit API keys):\n\n| Environment variable | Purpose |\n| --- | --- |\n| `ANTHROPIC_API_KEY` | Anthropic API key |\n| `CTS_ANTHROPIC_MODEL` | Anthropic model identifier enabled for your API account |\n| `FFMPEG_PATH` | Optional full path to `ffmpeg.exe` if it is not on PATH |\n| `FFPROBE_PATH` | Optional full path to `ffprobe.exe` if it is not on PATH |\n\nReference analysis is based on sampled still frames, so exact cuts, motion and audio events are not guaranteed. Use footage you have the right to analyse.\n\n### AI (3 tools)
 `elevenlabs_list_voices` `elevenlabs_generate_speech` `elevenlabs_generate_captions_voice`
 
 ### Playback & Scripting (22 tools)
