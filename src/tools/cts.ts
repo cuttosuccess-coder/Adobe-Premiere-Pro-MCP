@@ -2,9 +2,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, basename } from "node:path";
+import { tmpdir } from "node:os";
 import { toolResult } from "../bridge.js";
 
 const execFileAsync = promisify(execFile);
@@ -159,4 +160,118 @@ export function registerCtsTools(server: McpServer) {
       }
     }
   );
+
+  server.registerTool(
+    "cts_analyze_reference_video",
+    {
+      description: "Analyse a locally available reference video for editing language. Extracts evenly spaced frames with FFmpeg and sends those frames to the Anthropic vision API. Reports shot types, composition, transitions/pacing cues, graphics, color and audio observations. This is sampled-frame analysis, not a frame-accurate edit decision list. Requires FFMPEG_PATH (optional), ANTHROPIC_API_KEY and CTS_ANTHROPIC_MODEL environment variables.",
+      inputSchema: {
+        file_path: z.string().min(1).describe("Absolute path to a local reference video file"),
+        sample_interval_seconds: z.number().min(1).max(60).default(4).describe("Approximate seconds between sampled frames"),
+        max_frames: z.number().int().min(2).max(16).default(10).describe("Maximum number of frames sent for analysis"),
+        creative_context: z.string().max(2000).optional().describe("Optional context such as platform, audience, desired mood or video type"),
+      },
+    },
+    async ({ file_path, sample_interval_seconds, max_frames, creative_context }) => {
+      const apiKey = process.env.ANTHROPIC_API_KEY;
+      const model = process.env.CTS_ANTHROPIC_MODEL;
+      if (!apiKey || !model) {
+        return toolResult({
+          error: "CTS Vision is not configured.",
+          required_environment: ["ANTHROPIC_API_KEY", "CTS_ANTHROPIC_MODEL"],
+          note: "Set these environment variables in the environment used to launch the MCP server. No API key should be committed to GitHub.",
+        });
+      }
+
+      let tempDir: string | undefined;
+      try {
+        const metadata = await runFfprobe(file_path);
+        const duration = Number(metadata.format?.duration ?? 0);
+        if (!duration || duration <= 0) {
+          return toolResult({ error: "Could not determine the reference video's duration." });
+        }
+
+        tempDir = await mkdtemp(join(tmpdir(), "cts-vision-"));
+        const executable = process.env.FFMPEG_PATH || "ffmpeg";
+        const framePattern = join(tempDir, "frame-%03d.jpg");
+        const filter = `fps=1/${sample_interval_seconds},scale=w='min(960,iw)':h=-2`;
+        await execFileAsync(executable, [
+          "-hide_banner", "-loglevel", "error", "-i", file_path,
+          "-vf", filter, "-frames:v", String(max_frames),
+          "-q:v", "4", "-y", framePattern,
+        ], { windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
+
+        const files = (await readdir(tempDir)).filter((name) => name.endsWith(".jpg")).sort();
+        if (files.length < 1) {
+          return toolResult({ error: "FFmpeg did not extract any frames from the reference video." });
+        }
+
+        const contentBlocks: any[] = [];
+        for (let index = 0; index < files.length; index++) {
+          const bytes = await readFile(join(tempDir, files[index]));
+          contentBlocks.push({
+            type: "text",
+            text: `Sample frame ${index + 1}, approximately ${Math.min(index * sample_interval_seconds, duration).toFixed(2)} seconds into the video:`,
+          });
+          contentBlocks.push({
+            type: "image",
+            source: { type: "base64", media_type: "image/jpeg", data: bytes.toString("base64") },
+          });
+        }
+        contentBlocks.push({
+          type: "text",
+          text: [
+            "Analyse this video as an editing reference. Do not identify people unless necessary; focus on observable production and editing choices.",
+            "Return a concise, structured report with: overall style; shot-by-shot observations for the sampled frames; composition and camera language; graphics/text treatment; color and lighting; pacing clues; likely transition patterns (clearly label inferences); audio/music observations only if visible evidence or metadata supports them; and actionable techniques that could be recreated with separately supplied footage.",
+            "Do not claim exact cuts, audio events, or motion that cannot be established from the sampled still frames. Distinguish observations from hypotheses.",
+            creative_context ? `Creative context: ${creative_context}` : "",
+          ].filter(Boolean).join("\n"),
+        });
+
+        const response = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": apiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 3000,
+            messages: [{ role: "user", content: contentBlocks }],
+          }),
+        });
+        const responseText = await response.text();
+        if (!response.ok) {
+          return toolResult({
+            error: `Anthropic API request failed: ${response.status}`,
+            detail: responseText.slice(0, 3000),
+          });
+        }
+        const payload = JSON.parse(responseText);
+        const analysis = (payload.content ?? [])
+          .filter((block: any) => block.type === "text")
+          .map((block: any) => block.text)
+          .join("\n");
+        return toolResult({
+          file: basename(file_path),
+          duration_seconds: duration,
+          sampled_frames: files.length,
+          sample_interval_seconds,
+          model: payload.model ?? model,
+          analysis,
+          limitation: "Analysis is based on sampled still frames. It cannot reliably establish exact transitions, motion, or audio content.",
+        });
+      } catch (error: any) {
+        return toolResult({
+          error: "CTS Vision could not analyse this reference video.",
+          detail: error?.message ?? String(error),
+          hints: "Check the local file path, FFmpeg installation, API key, model name and network access.",
+        });
+      } finally {
+        if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  );
+
 }
