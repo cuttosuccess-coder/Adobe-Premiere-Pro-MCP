@@ -329,7 +329,7 @@ export function registerCtsTools(server: McpServer) {
           }
         }
 
-        const boundaryTimes = [...sceneLog.matchAll(/pts_time:([0-9]+(?:\\.[0-9]+)?)/g)]
+        const boundaryTimes = [...sceneLog.matchAll(/pts_time:([0-9]+(?:\.[0-9]+)?)/g)]
           .map((match) => Number(match[1]))
           .filter((time) => Number.isFinite(time) && time > 0 && time < duration)
           .filter((time, index, all) => index === 0 || time - all[index - 1] > 0.05)
@@ -337,10 +337,10 @@ export function registerCtsTools(server: McpServer) {
 
         const silences: Array<{ start: number; end?: number; duration?: number }> = [];
         let openSilence: number | undefined;
-        for (const match of silenceLog.matchAll(/silence_start: ([0-9]+(?:\\.[0-9]+)?)/g)) {
+        for (const match of silenceLog.matchAll(/silence_start: ([0-9]+(?:\.[0-9]+)?)/g)) {
           openSilence = Number(match[1]);
         }
-        const events = [...silenceLog.matchAll(/silence_(start|end): ([0-9]+(?:\\.[0-9]+)?)/g)];
+        const events = [...silenceLog.matchAll(/silence_(start|end): ([0-9]+(?:\.[0-9]+)?)/g)];
         for (const event of events) {
           const time = Number(event[2]);
           if (event[1] === "start") {
